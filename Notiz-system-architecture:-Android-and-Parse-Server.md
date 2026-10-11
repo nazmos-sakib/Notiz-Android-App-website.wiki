@@ -327,4 +327,4 @@ The protocol provides eventual synchronization under successful connectivity and
 | New attachment type | Local storage → inspector/crypto/manifests → server MIME/size/provenance checks → rendering → backup and deletion |
 | Deployment/storage change | Pi configuration → Parse adapters/URLs → file hooks → backups and restore → live two-device/deletion checks |
 
-For exact commands use [DEVELOPMENT.md](DEVELOPMENT.md). For server-specific service names, topology and recovery commands use [PI_DEPLOYMENT.md](PI_DEPLOYMENT.md); its outstanding inventory must be completed from the Pi before those details can be claimed as verified architecture.
+For exact commands use [DEVELOPMENT.md](https://github.com/nazmos-sakib/Notiz-Android-App-website/wiki/DEVELOPMENT). For server-specific service names, topology and recovery commands use [PI_DEPLOYMENT.md](https://github.com/nazmos-sakib/Notiz-Android-App-website/wiki/PI_DEPLOYMENT); its outstanding inventory must be completed from the Pi before those details can be claimed as verified architecture.
