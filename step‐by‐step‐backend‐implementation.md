@@ -218,7 +218,7 @@ One hardware detail changes our database plan: standard MongoDB 5.0+ ARM binarie
 
 Run everything below **on the Pi through SSH**. assuming the SSD is mounted at `/srv/notiz`.
 
-### 1. Check for an existing Docker installation**
+### 1. Check for an existing Docker installation
 
 ```bash
 docker --version
@@ -232,7 +232,7 @@ If Docker already works or any listed package has `ii` at the start of its row, 
 
 Otherwise, continue.
 
-### 2. Install the repository prerequisites**
+### 2. Install the repository prerequisites
 
 ```bash
 sudo apt update
@@ -248,7 +248,7 @@ sudo curl -fsSL https://download.docker.com/linux/debian/gpg \
 sudo chmod a+r /etc/apt/keyrings/docker.asc
 ```
 
-### 3. Add Docker’s Debian repository**
+### 3. Add Docker’s Debian repository
 
 Copy this whole block:
 
@@ -271,7 +271,7 @@ sudo apt install -y docker-ce docker-ce-cli containerd.io \
   docker-buildx-plugin docker-compose-plugin
 ```
 
-### 4. Make Docker depend on the SSD**
+### 4. Make Docker depend on the SSD
 
 First, confirm the mount:
 
@@ -297,7 +297,7 @@ This makes Docker require the storage mount and refuse to start if `/srv/notiz` 
 
 This applies to **all Docker containers on this Pi**, which is appropriate for a dedicated backend host. It prevents future database containers from writing into the underlying SD-card directory when the SSD is absent.
 
-### 5. Enable automatic startup**
+### 5. Enable automatic startup
 
 ```bash
 sudo systemctl daemon-reload
@@ -321,7 +321,7 @@ active
 
 Docker’s service starts at boot. Later, each backend container will also receive a restart policy so Parse and the database restart automatically.
 
-### 6. Verify Docker and Compose**
+### 6. Verify Docker and Compose
 
 ```bash
 sudo docker run --rm hello-world
@@ -343,7 +343,7 @@ It should print a version number.
 
 Use `sudo docker` throughout this setup; there is no need to change your user’s group membership.
 
-### 7. Verify startup after a reboot**
+### 7. Verify startup after a reboot
 
 ```bash
 sudo reboot
@@ -376,7 +376,7 @@ For Pi 4, use PostgreSQL as the development backend database. Parse supports Pos
 
 Run these commands **on the Pi**.
 
-### 1. Select your actual SSD mount point**
+### 1. Select your actual SSD mount point
 
 This command asks you to enter the path, so we won’t assume its location:
 
@@ -394,7 +394,7 @@ findmnt --mountpoint "$NOTIZ_SSD"
 
 **Continue only if this displays your SSD.** Keep this SSH session open so the variable remains available.
 
-### 2. Create the deployment directory**
+### 2. Create the deployment directory
 
 ```bash
 sudo mkdir -p "$NOTIZ_SSD/notiz-backend"
@@ -412,7 +412,7 @@ sudo mkdir -p postgres-data
 
 Everything in this deployment directory will reside on the SSD.
 
-### 3. Generate the database administrator password**
+### 3. Generate the database administrator password
 
 ```bash
 sudo apt install -y openssl
@@ -442,7 +442,7 @@ The password is saved locally without printing it. **Do not share this file or r
 
 The official PostgreSQL image supports loading the initial password from a file. [PostgreSQL Docker image documentation](https://hub.docker.com/_/postgres)
 
-### 4. Create the database image configuration**
+### 4. Create the database image configuration
 
 We’ll include PostGIS so the database has the extension used by Parse’s PostgreSQL adapter.
 
@@ -478,7 +478,7 @@ CREATE EXTENSION IF NOT EXISTS postgis;
 
 Save and exit.
 
-### 5. Create the Docker Compose configuration**
+### 5. Create the Docker Compose configuration
 
 ```bash
 nano compose.yaml
@@ -538,7 +538,7 @@ This configuration:
 
 The `postgres` account is for administration. We’ll create a separate account for Parse when connecting the server.
 
-### 6. Build and start the database**
+### 6. Build and start the database
 
 Check the configuration:
 
@@ -579,7 +579,7 @@ sudo docker compose logs --tail=80 db
 
 
 
-**7. Verify the database and storage**
+### 7. Verify the database and storage
 
 Run a real database query:
 
@@ -626,7 +626,7 @@ sudo docker inspect "$(sudo docker compose ps -q db)" \
 
 One line must map your SSD’s `notiz-backend/postgres-data` directory to `/var/lib/postgresql/data`.
 
-**8. Verify automatic recovery after reboot**
+### 8. Verify automatic recovery after reboot
 
 Note your deployment directory:
 
@@ -660,4 +660,369 @@ Raspberry Pi
     └── db container
         ├── PostgreSQL server — runs continuously and stores data
         └── psql client — runs when you execute our command
+```
+
+## Parse Server locally
+
+when database is healthy and PostGIS is working then the next step is to **run Parse Server locally on the Pi and connect it to PostgreSQL**.
+
+This stage creates a development server accessible from the Pi itself. other code like Cloud Code, permissions, HTTPS, and Android connection will be added afterward.
+
+### 1. Open your deployment directory
+
+On the Pi, enter the existing `notiz-backend` directory on your SSD—the directory containing `compose.yaml`.
+
+Check:
+
+```bash
+pwd
+sudo docker compose ps
+```
+
+You should see your healthy database.
+
+Back up the Compose configuration:
+
+```bash
+cp -a compose.yaml compose.before-parse.yaml
+```
+
+### 2. Generate separate Parse credentials
+
+Create three new secret files. This block refuses to overwrite existing files:
+
+```bash
+(
+  set -e
+  set -o noclobber
+  umask 077
+
+  openssl rand -hex 32 > secrets/parse_db_password
+  openssl rand -hex 32 > secrets/parse_master_key
+  openssl rand -hex 32 > secrets/parse_client_key
+)
+```
+
+Their purposes are:
+
+| File | Purpose |
+|---|---|
+| `parse_db_password` | Parse’s database login |
+| `parse_master_key` | Server administration; never put it in Android |
+| `parse_client_key` | Identifies the Android client |
+
+Keep the existing `postgres_password` file unchanged.
+
+### 3. Create a database account for Parse
+
+Copy this entire block. It passes the generated password to PostgreSQL without printing it:
+
+```bash
+{
+  printf "\\set parse_password '%s'\n" "$(cat secrets/parse_db_password)"
+  cat <<'SQL'
+CREATE ROLE notiz_parse
+  LOGIN
+  PASSWORD :'parse_password'
+  NOSUPERUSER
+  NOCREATEDB
+  NOCREATEROLE;
+
+GRANT CONNECT ON DATABASE notiz TO notiz_parse;
+GRANT USAGE, CREATE ON SCHEMA public TO notiz_parse;
+SQL
+} | sudo docker compose exec -T db \
+  psql -U postgres -d notiz -v ON_ERROR_STOP=1
+```
+
+Expected output includes:
+
+```text
+CREATE ROLE
+GRANT
+GRANT
+```
+
+If it fails, stop and share the error. Do not regenerate the password.
+
+### 4. Install Parse’s dependencies
+
+We’ll use Node.js 24 inside Docker, which Parse lists as supported. [Parse compatibility documentation](https://github.com/parse-community/parse-server#nodejs)
+
+Create the source directory:
+
+```bash
+mkdir -p parse
+```
+
+Run:
+
+```bash
+sudo docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  --env HOME=/tmp \
+  --mount "type=bind,source=$PWD/parse,target=/app" \
+  --workdir /app \
+  node:24-bookworm-slim \
+  sh -c 'npm init -y && npm install --save-exact parse-server@latest express@5 @parse/fs-files-adapter@latest'
+```
+This command uses Docker to run Node.js and npm without requiring Node.js or npm to be installed directly on your computer.
+This downloads the current stable packages and records their exact versions in `package.json` and `package-lock.json`.
+
+The filesystem adapter will store uploaded files on your SSD. Its official package is `@parse/fs-files-adapter`. [Adapter documentation](https://github.com/parse-community/parse-server-fs-adapter)
+
+### 5. Create the Parse startup file
+
+```bash
+nano parse/server.js
+```
+
+Paste:
+
+```javascript
+const fs = require('node:fs');
+const express = require('express');
+const { ParseServer } = require('parse-server');
+const FSFilesAdapter = require('@parse/fs-files-adapter');
+
+function secret(name) {
+  const value = fs.readFileSync(`/run/secrets/${name}`, 'utf8').trim();
+  if (!value) {
+    throw new Error(`Missing secret: ${name}`);
+  }
+  return value;
+}
+
+async function main() {
+  const password = encodeURIComponent(secret('parse_db_password'));
+
+  const api = new ParseServer({
+    appId: 'notiz-dev',
+    appName: 'Notiz Development',
+    masterKey: secret('parse_master_key'),
+    clientKey: secret('parse_client_key'),
+
+    databaseURI: `postgres://notiz_parse:${password}@db:5432/notiz`,
+
+    serverURL: 'http://127.0.0.1:1337/parse',
+    publicServerURL: 'http://127.0.0.1:1337/parse',
+
+    filesAdapter: new FSFilesAdapter({
+      filesSubDirectory: '/app/files',
+    }),
+
+    allowClientClassCreation: false,
+    maxUploadSize: '25mb',
+  });
+
+  await api.start();
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use('/parse', api.app);
+
+  app.listen(1337, '0.0.0.0', () => {
+    console.log('Notiz Parse Server listening on port 1337');
+  });
+}
+
+main().catch((error) => {
+  console.error('Parse startup failed:', error.message);
+  process.exit(1);
+});
+```
+
+Save with **Ctrl+O**, **Enter**, then **Ctrl+X**.
+
+The `notiz-dev` application ID deliberately identifies this new development environment. We’ll plan production identity and migration separately.
+
+### 6. Create the Parse Docker image
+
+```bash
+nano parse/Dockerfile
+```
+
+Paste:
+
+```dockerfile
+FROM node:24-bookworm-slim
+
+ENV NODE_ENV=production
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+
+COPY --chown=node:node server.js ./
+
+RUN mkdir -p /app/files && chown node:node /app/files
+
+USER node
+
+EXPOSE 1337
+CMD ["node", "server.js"]
+```
+
+Save and exit.
+
+Create a file that excludes the temporary host dependency directory from Docker builds:
+
+```bash
+nano parse/.dockerignore
+```
+
+Paste:
+
+```text
+node_modules
+npm-debug.log
+```
+
+Save and exit.
+
+### 7. Prepare file-storage permissions
+
+```bash
+sudo mkdir -p parse-files
+sudo chown 1000:1000 parse-files
+sudo chmod 700 parse-files
+```
+
+UID `1000` is the `node` account used inside this image.
+
+Allow the container’s non-root process to read its mounted secret files:
+
+```bash
+chmod 700 secrets
+chmod 444 secrets/parse_db_password
+chmod 444 secrets/parse_master_key
+chmod 444 secrets/parse_client_key
+```
+
+The parent `secrets` directory remains accessible only to your host user and root. Only the selected files will be mounted into Parse.
+
+### 8. Add Parse to Docker Compose
+
+Rather than rewriting your working database configuration, create a Compose override file:
+
+```bash
+nano compose.override.yaml
+```
+
+Paste:
+
+```yaml
+services:
+  parse:
+    build:
+      context: ./parse
+    restart: unless-stopped
+    init: true
+
+    depends_on:
+      db:
+        condition: service_healthy
+
+    ports:
+      - "127.0.0.1:1337:1337"
+
+    secrets:
+      - parse_db_password
+      - parse_master_key
+      - parse_client_key
+
+    volumes:
+      - type: bind
+        source: ./parse-files
+        target: /app/files
+        bind:
+          create_host_path: false
+
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:1337/parse/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+secrets:
+  parse_db_password:
+    file: ./secrets/parse_db_password
+  parse_master_key:
+    file: ./secrets/parse_master_key
+  parse_client_key:
+    file: ./secrets/parse_client_key
+```
+
+Save and exit.
+
+Docker Compose automatically combines this file with `compose.yaml`. Binding port 1337 to `127.0.0.1` keeps this unfinished backend accessible only through the Pi itself.
+
+### 9. Build and start Parse
+
+Validate:
+
+```bash
+sudo docker compose config --quiet
+```
+
+Then:
+
+```bash
+sudo docker compose up -d --build parse
+```
+
+Check:
+
+```bash
+sudo docker compose ps
+```
+
+Both services should eventually show **healthy**.
+
+If Parse is restarting or unhealthy:
+
+```bash
+sudo docker compose logs --tail=80 parse
+```
+
+Stop here if startup fails; 
+
+### 10. Test the API and database connection
+
+Run this **on the Pi**:
+
+```bash
+curl -i http://127.0.0.1:1337/parse/health
+```
+
+Expected: HTTP `200` and a response containing:
+
+```json
+{"status":"ok"}
+```
+
+Check whether Parse created its database tables:
+
+```bash
+sudo docker compose exec db psql -U postgres -d notiz \
+  -c "SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;"
+```
+
+You should see Parse tables owned by `notiz_parse`, alongside PostGIS’s existing objects.
+
+Record the installed package versions:
+
+```bash
+sudo docker compose exec parse npm ls --depth=0
 ```
