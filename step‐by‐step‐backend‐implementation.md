@@ -218,7 +218,7 @@ One hardware detail changes our database plan: standard MongoDB 5.0+ ARM binarie
 
 Run everything below **on the Pi through SSH**. assuming the SSD is mounted at `/srv/notiz`.
 
-**1. Check for an existing Docker installation**
+### 1. Check for an existing Docker installation**
 
 ```bash
 docker --version
@@ -232,7 +232,7 @@ If Docker already works or any listed package has `ii` at the start of its row, 
 
 Otherwise, continue.
 
-**2. Install the repository prerequisites**
+### 2. Install the repository prerequisites**
 
 ```bash
 sudo apt update
@@ -248,7 +248,7 @@ sudo curl -fsSL https://download.docker.com/linux/debian/gpg \
 sudo chmod a+r /etc/apt/keyrings/docker.asc
 ```
 
-**3. Add Docker’s Debian repository**
+### 3. Add Docker’s Debian repository**
 
 Copy this whole block:
 
@@ -271,7 +271,7 @@ sudo apt install -y docker-ce docker-ce-cli containerd.io \
   docker-buildx-plugin docker-compose-plugin
 ```
 
-**4. Make Docker depend on the SSD**
+### 4. Make Docker depend on the SSD**
 
 First, confirm the mount:
 
@@ -297,7 +297,7 @@ This makes Docker require the storage mount and refuse to start if `/srv/notiz` 
 
 This applies to **all Docker containers on this Pi**, which is appropriate for a dedicated backend host. It prevents future database containers from writing into the underlying SD-card directory when the SSD is absent.
 
-**5. Enable automatic startup**
+### 5. Enable automatic startup**
 
 ```bash
 sudo systemctl daemon-reload
@@ -321,7 +321,7 @@ active
 
 Docker’s service starts at boot. Later, each backend container will also receive a restart policy so Parse and the database restart automatically.
 
-**6. Verify Docker and Compose**
+### 6. Verify Docker and Compose**
 
 ```bash
 sudo docker run --rm hello-world
@@ -343,7 +343,7 @@ It should print a version number.
 
 Use `sudo docker` throughout this setup; there is no need to change your user’s group membership.
 
-**7. Verify startup after a reboot**
+### 7. Verify startup after a reboot**
 
 ```bash
 sudo reboot
@@ -368,7 +368,7 @@ If Docker fails to start, collect its diagnostic output:
 sudo journalctl -u docker -b --no-pager -n 60
 ```
 
-## Deploy Parse Server and its database
+## Deploy PostgreSQL database in docker
 
 Ater Docker is working, **create a persistent PostgreSQL database on the SSD and verify that it restarts after reboot**.
 
@@ -376,7 +376,7 @@ For Pi 4, use PostgreSQL as the development backend database. Parse supports Pos
 
 Run these commands **on the Pi**.
 
-**1. Select your actual SSD mount point**
+### 1. Select your actual SSD mount point**
 
 This command asks you to enter the path, so we won’t assume its location:
 
@@ -394,7 +394,7 @@ findmnt --mountpoint "$NOTIZ_SSD"
 
 **Continue only if this displays your SSD.** Keep this SSH session open so the variable remains available.
 
-**2. Create the deployment directory**
+### 2. Create the deployment directory**
 
 ```bash
 sudo mkdir -p "$NOTIZ_SSD/notiz-backend"
@@ -412,7 +412,7 @@ sudo mkdir -p postgres-data
 
 Everything in this deployment directory will reside on the SSD.
 
-**3. Generate the database administrator password**
+### 3. Generate the database administrator password**
 
 ```bash
 sudo apt install -y openssl
@@ -442,7 +442,7 @@ The password is saved locally without printing it. **Do not share this file or r
 
 The official PostgreSQL image supports loading the initial password from a file. [PostgreSQL Docker image documentation](https://hub.docker.com/_/postgres)
 
-**4. Create the database image configuration**
+### 4. Create the database image configuration**
 
 We’ll include PostGIS so the database has the extension used by Parse’s PostgreSQL adapter.
 
@@ -478,7 +478,7 @@ CREATE EXTENSION IF NOT EXISTS postgis;
 
 Save and exit.
 
-**5. Create the Docker Compose configuration**
+### 5. Create the Docker Compose configuration**
 
 ```bash
 nano compose.yaml
@@ -538,7 +538,7 @@ This configuration:
 
 The `postgres` account is for administration. We’ll create a separate account for Parse when connecting the server.
 
-**6. Build and start the database**
+### 6. Build and start the database**
 
 Check the configuration:
 
