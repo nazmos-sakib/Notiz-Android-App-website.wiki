@@ -662,7 +662,7 @@ Raspberry Pi
         └── psql client — runs when you execute our command
 ```
 
-## Parse Server locally
+## Parse Server locally/Docker
 
 when database is healthy and PostGIS is working then the next step is to **run Parse Server locally on the Pi and connect it to PostgreSQL**.
 
@@ -801,6 +801,7 @@ async function main() {
     appName: 'Notiz Development',
     masterKey: secret('parse_master_key'),
     clientKey: secret('parse_client_key'),
+    logLevel: 'warn',
 
     databaseURI: `postgres://notiz_parse:${password}@db:5432/notiz`,
 
@@ -1026,3 +1027,581 @@ Record the installed package versions:
 ```bash
 sudo docker compose exec parse npm ls --depth=0
 ```
+
+### Preapre Parse server for Notiz Cloud Code
+
+### 1. Prepare the Cloud Code directory — on the Pi
+
+Inside your existing `notiz-backend` directory, run:
+
+```bash
+mkdir -p parse/cloud
+cp -a parse/server.js parse/server.before-cloud.js
+cp -a parse/Dockerfile parse/Dockerfile.before-cloud
+pwd
+```
+
+Keep the path printed by `pwd` for the next step.
+
+### 2. Copy Cloud Code — from your Mac
+
+Your project already contains the backend file:
+
+[backend/cloud/main.js](/Notiz/backend/cloud/main.js)
+
+Open a **separate terminal on your Mac**, outside the Pi’s SSH session.
+
+Run this command after replacing both placeholders:
+
+```bash
+scp "/Notiz/backend/cloud/main.js" \
+  YOUR_SSH_DESTINATION:YOUR_BACKEND_DIRECTORY/parse/cloud/main.js
+```
+
+Replace:
+
+- `YOUR_SSH_DESTINATION` with the username and hostname/IP you use for SSH.
+- `YOUR_BACKEND_DIRECTORY` with the full directory printed by `pwd`.
+
+If your SSH connection uses a custom port, add `-P PORT_NUMBER` to `scp`.
+
+### 3. Verify the transferred file — on the Pi
+
+Return to your Pi’s SSH session and run:
+
+```bash
+ls -lh parse/cloud/main.js
+```
+
+Check that it contains the expected functions:
+
+```bash
+grep -n 'Parse.Cloud.define' parse/cloud/main.js
+```
+
+You should see definitions for:
+
+- `getAttachmentKey`
+- `SAVE_SYNCED_OBJECT_FUNCTION`, whose value is `saveSyncedObject`
+- `deleteAccount`
+
+I checked this repository file: its only explicit module dependency is Node’s built-in `crypto`, so no additional package is needed for this Cloud Code.
+
+### 4. Tell Parse where to load Cloud Code
+
+Open:
+
+```bash
+nano parse/server.js
+```
+
+Inside the `new ParseServer({ ... })` configuration, add:
+
+```javascript
+cloud: '/app/cloud/main.js',
+```
+
+For example:
+
+```javascript
+const api = new ParseServer({
+  appId: 'notiz-dev',
+  appName: 'Notiz Development',
+  cloud: '/app/cloud/main.js',
+  masterKey: secret('parse_master_key'),
+  clientKey: secret('parse_client_key'),
+
+  // Keep the remaining existing settings.
+});
+```
+
+**Add the one setting to your existing file; do not replace the full configuration with this shortened example.**
+
+The `cloud` option tells Parse which file to execute to register your functions and database triggers. [Parse Cloud Code configuration](https://docs.parseplatform.org/parse-server/guide/)
+
+Save and exit.
+
+### 5. Include Cloud Code in the Docker image
+
+Open:
+
+```bash
+nano parse/Dockerfile
+```
+
+Immediately after:
+
+```dockerfile
+COPY --chown=node:node server.js ./
+```
+
+Add:
+
+```dockerfile
+COPY --chown=node:node cloud/ ./cloud/
+```
+
+Save and exit.
+
+Cloud Code will now be included in each rebuilt Parse image.
+
+### 6. Check syntax and rebuild
+
+Check the transferred JavaScript using the running container:
+
+```bash
+sudo docker compose exec -T parse node --check < parse/cloud/main.js
+```
+
+Check the updated startup file:
+
+```bash
+sudo docker compose exec -T parse node --check < parse/server.js
+```
+
+No output means the syntax checks passed.
+
+Rebuild and deploy Parse:
+
+```bash
+sudo docker compose up -d --build --no-deps parse
+```
+
+Check:
+
+```bash
+sudo docker compose ps
+sudo docker compose logs --tail=60 parse
+```
+
+Parse should become healthy without startup errors.
+
+### 7. Verify that the functions require authentication
+
+Run the following block on the Pi, from the deployment directory:
+
+```bash
+sudo docker compose exec -T parse node <<'NODE'
+const fs = require('node:fs');
+
+async function main() {
+  const clientKey = fs
+    .readFileSync('/run/secrets/parse_client_key', 'utf8')
+    .trim();
+
+  for (const name of ['getAttachmentKey', 'saveSyncedObject']) {
+    const response = await fetch(
+      `http://127.0.0.1:1337/parse/functions/${name}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Parse-Application-Id': 'notiz-dev',
+          'X-Parse-Client-Key': clientKey,
+        },
+        body: '{}',
+      }
+    );
+
+    console.log(name, response.status, await response.text());
+  }
+}
+
+main().catch(error => {
+  console.error(error.message);
+  process.exit(1);
+});
+NODE
+```
+
+These requests deliberately contain **no user session**.
+
+The expected result is an authentication-related rejection for both functions. The exact wording may vary, but it should indicate that a user must be authenticated.
+
+- **Authentication required:** expected.
+- **Invalid function / function not found:** Cloud Code was not registered correctly.
+- **Unauthorized application/key:** the request failed before reaching the function, so registration is not yet verified.
+
+This check does not create notes, generate attachment keys, or delete accounts.
+
+## Setup database Scheema
+
+Those are the expected responses: **both Cloud Functions are loaded and require login**.
+
+Next, we’ll create the six application classes, configure their permissions, and install the indexes that synchronization requires.
+
+Run everything below **on the Pi, inside your `notiz-backend` directory**. Keep the server bound to `127.0.0.1` during this setup.
+
+### 1. Back up the database
+
+```bash
+mkdir -p backups
+chmod 700 backups
+```
+
+```bash
+(
+  set -e
+  umask 077
+  sudo docker compose exec -T db pg_dump -U postgres -d notiz -Fc \
+    > "backups/before-schema-$(date +%Y%m%d-%H%M%S).dump"
+)
+```
+
+Check that a backup file was created:
+
+```bash
+ls -lh backups
+```
+
+If the backup command reports an error, stop before proceeding.
+
+### 2. Create the schema setup script
+
+I checked your Android code as well as the backend README. The script includes the extra fields used by the app: note timestamps and the user’s display name and privacy-policy acceptance fields.
+
+```bash
+mkdir -p scripts
+nano scripts/setup-schema.js
+```
+
+Paste this:
+
+```javascript
+const fs = require('node:fs');
+const { isDeepStrictEqual } = require('node:util');
+
+const base = 'http://127.0.0.1:1337/parse';
+const masterKey = fs
+  .readFileSync('/run/secrets/parse_master_key', 'utf8')
+  .trim();
+
+const field = type => ({ type });
+const owner = { type: 'Pointer', targetClass: '_User' };
+
+function permissions(authenticated) {
+  const result = {};
+  for (const operation of [
+    'find', 'get', 'count', 'create', 'update', 'delete',
+  ]) {
+    result[operation] = authenticated
+      ? { requiresAuthentication: true }
+      : {};
+  }
+  result.addField = {};
+  return result;
+}
+
+const definitions = {
+  UserProfile: {
+    owner,
+    user: owner,
+    displayName: field('String'),
+    avatar: field('File'),
+  },
+
+  Note: {
+    owner,
+    clientId: field('String'),
+    title: field('String'),
+    document: field('Object'),
+    revision: field('Number'),
+    isPinned: field('Boolean'),
+    isArchived: field('Boolean'),
+    isDeleted: field('Boolean'),
+    deletedAt: field('Date'),
+    color: field('Number'),
+    clientCreatedAt: field('Date'),
+    clientUpdatedAt: field('Date'),
+  },
+
+  Label: {
+    owner,
+    clientId: field('String'),
+    name: field('String'),
+    revision: field('Number'),
+    isDeleted: field('Boolean'),
+    deletedAt: field('Date'),
+  },
+
+  Attachment: {
+    owner,
+    clientId: field('String'),
+    fileName: field('String'),
+    mimeType: field('String'),
+    sha256: field('String'),
+    ciphertextSha256: field('String'),
+    byteSize: field('Number'),
+    revision: field('Number'),
+    isDeleted: field('Boolean'),
+    noteIds: field('Array'),
+    encryptionVersion: field('Number'),
+    nonce: field('String'),
+    file: field('File'),
+  },
+
+  SyncSecret: {
+    owner,
+    version: field('Number'),
+    keyMaterial: field('String'),
+  },
+
+  SyncLock: {
+    owner,
+    key: field('String'),
+    expiresAt: field('Date'),
+  },
+
+  _User: {
+    displayName: field('String'),
+    googleEmail: field('String'),
+    privacyPolicyVersion: field('String'),
+    privacyAcceptedAt: field('Date'),
+  },
+};
+
+async function api(method, path, body) {
+  const response = await fetch(`${base}${path}`, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Parse-Application-Id': 'notiz-dev',
+      'X-Parse-Master-Key': masterKey,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  const result = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      `${method} ${path}: ${result.code} ${result.error}`
+    );
+  }
+
+  return result;
+}
+
+function checkFields(name, existing, expected) {
+  for (const [key, spec] of Object.entries(expected)) {
+    const actual = existing[key];
+    if (!actual) continue;
+
+    if (
+      actual.type !== spec.type ||
+      actual.targetClass !== spec.targetClass
+    ) {
+      throw new Error(`Field type mismatch: ${name}.${key}`);
+    }
+  }
+}
+
+async function main() {
+  const inventory = await api('GET', '/schemas');
+  const existing = new Map(
+    inventory.results.map(schema => [schema.className, schema])
+  );
+
+  // Check all existing field types before making any changes.
+  for (const [name, fields] of Object.entries(definitions)) {
+    checkFields(name, existing.get(name)?.fields || {}, fields);
+  }
+
+  for (const [name, fields] of Object.entries(definitions)) {
+    const current = existing.get(name);
+    let clp;
+
+    if (name === '_User') {
+      clp = {
+        ...(current?.classLevelPermissions || {}),
+        find: {},
+        count: {},
+        get: { requiresAuthentication: true },
+        create: { '*': true },
+        update: { requiresAuthentication: true },
+        delete: {},
+        addField: {},
+      };
+    } else {
+      clp = permissions(
+        name !== 'SyncSecret' && name !== 'SyncLock'
+      );
+    }
+
+    const missingFields = Object.fromEntries(
+      Object.entries(fields).filter(
+        ([key]) => !current?.fields?.[key]
+      )
+    );
+
+    await api(current ? 'PUT' : 'POST', `/schemas/${name}`, {
+      fields: missingFields,
+      classLevelPermissions: clp,
+    });
+
+    const saved = await api('GET', `/schemas/${name}`);
+    checkFields(name, saved.fields, fields);
+
+    for (const key of Object.keys(fields)) {
+      if (!saved.fields[key]) {
+        throw new Error(`Missing field after setup: ${name}.${key}`);
+      }
+    }
+
+    for (const [operation, expected] of Object.entries(clp)) {
+      if (!isDeepStrictEqual(
+        saved.classLevelPermissions[operation],
+        expected
+      )) {
+        throw new Error(
+          `Permission verification failed: ${name}.${operation}`
+        );
+      }
+    }
+
+    console.log(`${name}: fields and permissions verified`);
+  }
+}
+
+main().catch(error => {
+  console.error(error.message);
+  process.exit(1);
+});
+```
+
+Save and exit.
+
+This script:
+
+- Creates missing classes and fields.
+- Refuses to change an existing field to a different type.
+- Requires login for ordinary application-class operations.
+- Denies all client operations on `SyncSecret` and `SyncLock`.
+- Allows signup while restricting user queries and updates.
+- Reads back the configuration to verify it.
+
+Your Cloud Code and object ACLs provide the additional owner restrictions. We’ll test those with two accounts afterward.
+
+### 3. Run the schema script
+
+```bash
+sudo docker compose exec -T parse node < scripts/setup-schema.js
+```
+
+Expected output:
+
+```text
+UserProfile: fields and permissions verified
+Note: fields and permissions verified
+Label: fields and permissions verified
+Attachment: fields and permissions verified
+SyncSecret: fields and permissions verified
+SyncLock: fields and permissions verified
+_User: fields and permissions verified
+```
+
+**If an error appears, stop before proceeding.** The script can be rerun after correcting a problem; it does not delete existing classes or data.
+
+### 4. Create the PostgreSQL indexes
+
+We’ll maintain these indexes explicitly in SQL. Parse’s PostgreSQL adapter stores pointer values in their named columns, so the owner indexes use `"owner"`. [Parse 9.10.0 PostgreSQL implementation](https://raw.githubusercontent.com/parse-community/parse-server/9.10.0/src/Adapters/Storage/Postgres/PostgresStorageAdapter.js)
+
+```bash
+nano scripts/setup-indexes.sql
+```
+
+Paste:
+
+```sql
+BEGIN;
+
+SET LOCAL ROLE notiz_parse;
+
+CREATE UNIQUE INDEX IF NOT EXISTS notiz_profile_user_uq
+  ON public."UserProfile" ("user");
+
+CREATE UNIQUE INDEX IF NOT EXISTS notiz_note_owner_client_uq
+  ON public."Note" ("owner", "clientId");
+
+CREATE INDEX IF NOT EXISTS notiz_note_sync_idx
+  ON public."Note" ("owner", "updatedAt", "objectId");
+
+CREATE INDEX IF NOT EXISTS notiz_note_deleted_idx
+  ON public."Note" ("owner", "isDeleted", "updatedAt");
+
+CREATE UNIQUE INDEX IF NOT EXISTS notiz_label_owner_client_uq
+  ON public."Label" ("owner", "clientId");
+
+CREATE INDEX IF NOT EXISTS notiz_label_sync_idx
+  ON public."Label" ("owner", "updatedAt", "objectId");
+
+CREATE UNIQUE INDEX IF NOT EXISTS notiz_attachment_owner_client_uq
+  ON public."Attachment" ("owner", "clientId");
+
+CREATE UNIQUE INDEX IF NOT EXISTS notiz_attachment_owner_hash_uq
+  ON public."Attachment" ("owner", "sha256");
+
+CREATE INDEX IF NOT EXISTS notiz_attachment_sync_idx
+  ON public."Attachment" ("owner", "updatedAt");
+
+CREATE UNIQUE INDEX IF NOT EXISTS notiz_secret_owner_version_uq
+  ON public."SyncSecret" ("owner", "version");
+
+CREATE UNIQUE INDEX IF NOT EXISTS notiz_lock_key_uq
+  ON public."SyncLock" ("key");
+
+CREATE INDEX IF NOT EXISTS notiz_lock_expiry_idx
+  ON public."SyncLock" ("expiresAt");
+
+COMMIT;
+```
+
+Save and exit.
+
+The most critical index is **`notiz_lock_key_uq`**. It prevents two synchronization operations from acquiring the same lock simultaneously.
+
+Run:
+
+```bash
+sudo docker compose exec -T db \
+  psql -U postgres -d notiz -v ON_ERROR_STOP=1 \
+  < scripts/setup-indexes.sql
+```
+
+Expected: `BEGIN`, `SET`, twelve `CREATE INDEX` messages, and `COMMIT`.
+
+The transaction rolls back these index changes if a statement fails. If duplicate data prevents a unique index from being created, share the error rather than deleting records.
+
+### 5. Verify the installed indexes
+
+```bash
+sudo docker compose exec db psql -U postgres -d notiz -c "
+SELECT tablename, indexname, indexdef
+FROM pg_indexes
+WHERE schemaname = 'public'
+  AND starts_with(indexname, 'notiz_')
+ORDER BY tablename, indexname;
+"
+```
+
+You should see **12 rows**. Seven should contain `CREATE UNIQUE INDEX`, including:
+
+```text
+notiz_lock_key_uq
+```
+
+These are PostgreSQL-managed indexes; keep the SQL script as part of your deployment configuration.
+
+### 6. Check that Parse is still healthy
+
+```bash
+sudo docker compose ps
+curl -sS http://127.0.0.1:1337/parse/health
+```
+
+Expected health response:
+
+```json
+{"status":"ok"}
+```
+ 
