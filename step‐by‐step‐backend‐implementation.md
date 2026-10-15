@@ -806,7 +806,7 @@ async function main() {
     databaseURI: `postgres://notiz_parse:${password}@db:5432/notiz`,
 
     serverURL: 'http://127.0.0.1:1337/parse',
-    publicServerURL: 'http://127.0.0.1:1337/parse',
+    publicServerURL: 'http://127.0.0.1:1337/parse', //change this to 'http://192.168.2.200:1337/parse' for locall availability
 
     filesAdapter: new FSFilesAdapter({
       filesSubDirectory: '/app/files',
