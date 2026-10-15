@@ -1293,11 +1293,29 @@ function permissions(authenticated) {
 }
 
 const definitions = {
+
   UserProfile: {
     owner,
     user: owner,
     displayName: field('String'),
     avatar: field('File'),
+  },
+
+  AccountDeletion: {
+    ownerId: field('String'),
+    requestedAt: field('Date'),
+    lastCheckedAt: field('Date'),
+    completedAt: field('Date'),
+    lastError: field('String'),
+  },
+
+  OwnedFile: {
+    ownerId: field('String'),
+    uploadToken: field('String'),
+    fileName: field('String'),
+    file: field('File'),
+    pending: field('Boolean'),
+    deleted: field('Boolean'),
   },
 
   Note: {
@@ -1309,6 +1327,7 @@ const definitions = {
     isPinned: field('Boolean'),
     isArchived: field('Boolean'),
     isDeleted: field('Boolean'),
+    isPermanentlyDeleted: field('Boolean'),
     deletedAt: field('Date'),
     color: field('Number'),
     clientCreatedAt: field('Date'),
@@ -1423,9 +1442,20 @@ async function main() {
         addField: {},
       };
     } else {
-      clp = permissions(
-        name !== 'SyncSecret' && name !== 'SyncLock'
-      );
+      const internal = [
+        'SyncSecret',
+        'SyncLock',
+        'AccountDeletion',
+        'OwnedFile',
+      ].includes(name);
+
+      clp = permissions(!internal);
+
+      if (name === 'Note' || name === 'Label') {
+        clp.create = {};
+        clp.update = {};
+        clp.delete = {};
+      }
     }
 
     const missingFields = Object.fromEntries(
@@ -1481,6 +1511,34 @@ This script:
 - Reads back the configuration to verify it.
 
 Your Cloud Code and object ACLs provide the additional owner restrictions. We’ll test those with two accounts afterward.
+
+(this file is added letter)
+Add the six new PostgreSQL indexes
+```bash
+nano scripts/setup-indexes.sql
+```
+
+```bash
+CREATE UNIQUE INDEX IF NOT EXISTS notiz_deletion_owner_uq
+  ON public."AccountDeletion" ("ownerId");
+
+CREATE INDEX IF NOT EXISTS notiz_deletion_checked_idx
+  ON public."AccountDeletion" ("lastCheckedAt");
+
+CREATE UNIQUE INDEX IF NOT EXISTS notiz_ownedfile_token_uq
+  ON public."OwnedFile" ("uploadToken");
+
+CREATE UNIQUE INDEX IF NOT EXISTS notiz_ownedfile_name_uq
+  ON public."OwnedFile" ("fileName");
+
+CREATE INDEX IF NOT EXISTS notiz_ownedfile_pending_idx
+  ON public."OwnedFile" ("ownerId", "pending");
+
+CREATE INDEX IF NOT EXISTS notiz_ownedfile_deleted_idx
+  ON public."OwnedFile" ("ownerId", "deleted");
+```
+Save and exit.
+
 
 ### 3. Run the schema script
 
